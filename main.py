@@ -1,12 +1,28 @@
+"""
+WHEEL47 — SANDBOX EDITION
+Telegram vehicle-information bot with:
+- Live RTO directory lookup (configurable endpoint)
+- NHTSA vPIC VIN decoder
+- Optional authorized RC API sandbox adapter
+- Owner name masked only when an actual name is returned by the RC provider
+- Daily usage limit stored in SQLite
+- Flask health endpoint for Render
+
+IMPORTANT:
+The RC provider request format varies by vendor/account. Configure RC_API_URL,
+RC_API_METHOD, RC_API_KEY, RC_API_KEY_HEADER, RC_API_KEY_PREFIX and
+RC_REQUEST_TEMPLATE to match the sandbox documentation supplied to your account.
+Do not assume the sample defaults are a vendor's official schema.
+"""
+
 import os
 import re
 import json
-import time
 import sqlite3
 import logging
 import threading
+import asyncio
 from datetime import datetime, timezone, date
-from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from flask import Flask, jsonify
@@ -17,433 +33,526 @@ from telegram.ext import (
     ContextTypes, filters
 )
 
-# ============================================================
-# WHEEL47 V8 — FREE EDITION
-#
-# Live RTO directory lookup + NHTSA VIN decoder.
-# Does NOT scrape Parivahan or claim access to private RC data.
-# ============================================================
-
+# ---------------- Configuration ----------------
 TOKEN = os.getenv("TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 DAILY_LIMIT = max(1, int(os.getenv("DAILY_LIMIT", "20")))
-DATABASE = os.getenv("DATABASE_PATH", "wheel47_usage.sqlite3")
+DATABASE_PATH = os.getenv("DATABASE_PATH", "wheel47.sqlite3")
 
-# This is a public RTO directory endpoint, not an official RC database.
-# Override it in Render if the provider changes its API.
 RTO_API = os.getenv(
     "RTO_API",
     "https://rto-directory-api.vercel.app/v1/rto/lookup/"
 ).strip()
-
 VIN_API = "https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValues"
-REQUEST_TIMEOUT = (5, 15)
-USER_AGENT = "Wheel47/8.0 (+https://github.com/)"
+
+RC_API_URL = os.getenv("RC_API_URL", "").strip()
+RC_API_KEY = os.getenv("RC_API_KEY", "").strip()
+RC_API_METHOD = os.getenv("RC_API_METHOD", "POST").upper()
+RC_API_KEY_HEADER = os.getenv("RC_API_KEY_HEADER", "Authorization").strip()
+RC_API_KEY_PREFIX = os.getenv("RC_API_KEY_PREFIX", "Bearer").strip()
+RC_REQUEST_TEMPLATE = os.getenv(
+    "RC_REQUEST_TEMPLATE",
+    '{"vehicle_number":"{registration}"}'
+)
+RC_RESPONSE_ROOT = os.getenv("RC_RESPONSE_ROOT", "").strip()
+HTTP_TIMEOUT = (5, 20)
+USER_AGENT = "Wheel47/9.0"
+
+if not TOKEN:
+    raise RuntimeError("TOKEN is missing. Add your Telegram bot token in Render Environment.")
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s"
 )
-logger = logging.getLogger("wheel47")
+log = logging.getLogger("wheel47")
 
-if not TOKEN:
-    raise RuntimeError("Missing TOKEN environment variable. Set it in Render.")
-
-# ---------- Web health server ----------
+# ---------------- Web health server ----------------
 web = Flask(__name__)
 
 @web.get("/")
 def home():
-    return "Wheel47 V8 is running."
+    return "Wheel47 Sandbox Bot is running."
 
 @web.get("/health")
 def health():
     return jsonify({
         "status": "online",
-        "service": "Wheel47",
-        "version": "8.0",
+        "version": "9.0-sandbox",
+        "rc_sandbox_configured": bool(RC_API_URL and RC_API_KEY),
         "time_utc": datetime.now(timezone.utc).isoformat()
     })
 
 def run_web():
     web.run(host="0.0.0.0", port=PORT, use_reloader=False, threaded=True)
 
-# ---------- Persistent daily limits ----------
-_db_lock = threading.Lock()
+# ---------------- Persistent usage quota ----------------
+db_lock = threading.Lock()
 
 def init_db():
-    with _db_lock:
-        with sqlite3.connect(DATABASE, timeout=15) as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS usage (
-                    user_id INTEGER NOT NULL,
-                    usage_date TEXT NOT NULL,
-                    count INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (user_id, usage_date)
-                )
-            """)
-            conn.commit()
+    with db_lock, sqlite3.connect(DATABASE_PATH, timeout=20) as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS usage (
+                user_id INTEGER NOT NULL,
+                day TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, day)
+            )
+        """)
+        db.commit()
 
 def consume_quota(user_id):
     today = date.today().isoformat()
-    with _db_lock:
-        with sqlite3.connect(DATABASE, timeout=15) as conn:
-            conn.execute("""
-                INSERT OR IGNORE INTO usage(user_id, usage_date, count)
-                VALUES (?, ?, 0)
-            """, (int(user_id), today))
-            row = conn.execute(
-                "SELECT count FROM usage WHERE user_id=? AND usage_date=?",
-                (int(user_id), today)
-            ).fetchone()
-            used = int(row[0]) if row else 0
-            if used >= DAILY_LIMIT:
-                return False, used
-            conn.execute(
-                "UPDATE usage SET count=count+1 WHERE user_id=? AND usage_date=?",
-                (int(user_id), today)
-            )
-            conn.commit()
-            return True, used + 1
+    with db_lock, sqlite3.connect(DATABASE_PATH, timeout=20) as db:
+        db.execute(
+            "INSERT OR IGNORE INTO usage(user_id, day, count) VALUES (?, ?, 0)",
+            (int(user_id), today)
+        )
+        row = db.execute(
+            "SELECT count FROM usage WHERE user_id=? AND day=?",
+            (int(user_id), today)
+        ).fetchone()
+        used = int(row[0]) if row else 0
+        if used >= DAILY_LIMIT:
+            return False, used
+        db.execute(
+            "UPDATE usage SET count=count+1 WHERE user_id=? AND day=?",
+            (int(user_id), today)
+        )
+        db.commit()
+        return True, used + 1
 
-# ---------- Common helpers ----------
-def clean_input(value):
+def get_usage(user_id):
+    today = date.today().isoformat()
+    with db_lock, sqlite3.connect(DATABASE_PATH, timeout=20) as db:
+        row = db.execute(
+            "SELECT count FROM usage WHERE user_id=? AND day=?",
+            (int(user_id), today)
+        ).fetchone()
+    return int(row[0]) if row else 0
+
+# ---------------- Helpers ----------------
+def clean(value):
     return re.sub(r"[^A-Z0-9]", "", (value or "").upper())
 
-def value_or_na(value):
+def available(value):
     if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() not in {
+            "", "none", "null", "n/a", "na", "not available",
+            "not applicable", "unknown", "-"
+        }
+    return value != [] and value != {}
+
+def show(value):
+    if not available(value):
         return "Not available"
     if isinstance(value, (dict, list)):
-        value = json.dumps(value, ensure_ascii=False)
-    value = str(value).strip()
-    if not value or value.lower() in {
-        "none", "null", "not applicable", "not available",
-        "n/a", "na", "unknown", "-"
-    }:
-        return "Not available"
-    return value
+        return json.dumps(value, ensure_ascii=False)
+    return str(value).strip()
+
+def normalize_key(key):
+    return re.sub(r"[^a-z0-9]", "", str(key).lower())
 
 def find_value(data, aliases):
-    """Find a matching field recursively in differently-shaped JSON."""
-    aliases = {str(x).lower().replace("_", "").replace("-", "") for x in aliases}
+    wanted = {normalize_key(x) for x in aliases}
     if isinstance(data, dict):
         for key, value in data.items():
-            normalized = str(key).lower().replace("_", "").replace("-", "")
-            if normalized in aliases and value not in (None, "", [], {}):
+            if normalize_key(key) in wanted and available(value):
                 return value
         for value in data.values():
-            found = find_value(value, aliases)
-            if found not in (None, "", [], {}):
-                return found
+            result = find_value(value, aliases)
+            if available(result):
+                return result
     elif isinstance(data, list):
         for item in data:
-            found = find_value(item, aliases)
-            if found not in (None, "", [], {}):
-                return found
+            result = find_value(item, aliases)
+            if available(result):
+                return result
     return None
 
-def validate_registration(number):
-    # Standard Indian registration number; supports common old/new formats.
-    if re.fullmatch(r"[A-Z]{2}\d{1,2}[A-Z]{0,3}\d{1,4}", number):
-        return "STANDARD"
-    # Bharat Series: 22BH1234AA
+def mask_owner_name(name):
+    """Mask a real provider-returned name; never invent a name."""
+    if not available(name):
+        return "Not available"
+    # Avoid rendering arbitrary structured data as a person's name.
+    if not isinstance(name, str):
+        return "Not available"
+    words = name.strip().split()
+    if not words:
+        return "Not available"
+    masked = []
+    for word in words:
+        # Preserve initials; mask remaining characters.
+        if len(word) == 1:
+            masked.append(word[0].upper() + ".")
+        else:
+            masked.append(word[0].upper() + "*" * min(len(word) - 1, 8))
+    return " ".join(masked)
+
+def state_name(code):
+    states = {
+        "AN":"Andaman and Nicobar Islands","AP":"Andhra Pradesh",
+        "AR":"Arunachal Pradesh","AS":"Assam","BR":"Bihar","CH":"Chandigarh",
+        "CG":"Chhattisgarh","DD":"Dadra and Nagar Haveli and Daman and Diu",
+        "DL":"Delhi","GA":"Goa","GJ":"Gujarat","HR":"Haryana",
+        "HP":"Himachal Pradesh","JH":"Jharkhand","JK":"Jammu and Kashmir",
+        "KA":"Karnataka","KL":"Kerala","LA":"Ladakh","LD":"Lakshadweep",
+        "MH":"Maharashtra","ML":"Meghalaya","MN":"Manipur","MP":"Madhya Pradesh",
+        "MZ":"Mizoram","NL":"Nagaland","OD":"Odisha","PB":"Punjab",
+        "PY":"Puducherry","RJ":"Rajasthan","SK":"Sikkim","TN":"Tamil Nadu",
+        "TR":"Tripura","TS":"Telangana","UK":"Uttarakhand","UP":"Uttar Pradesh",
+        "WB":"West Bengal"
+    }
+    return states.get(code, "Not identified")
+
+def valid_registration(number):
     if re.fullmatch(r"\d{2}BH\d{4}[A-HJ-NP-Z]{1,2}", number):
         return "BH"
+    if re.fullmatch(r"[A-Z]{2}\d{1,2}[A-Z]{0,3}\d{1,4}", number):
+        return "STANDARD"
     return None
 
-def get_state_name(code):
-    # Names are used only to label the state code; office details come from live lookup.
-    states = {
-        "AN": "Andaman and Nicobar Islands", "AP": "Andhra Pradesh",
-        "AR": "Arunachal Pradesh", "AS": "Assam", "BR": "Bihar",
-        "CH": "Chandigarh", "CG": "Chhattisgarh", "DD": "Dadra and Nagar Haveli and Daman and Diu",
-        "DL": "Delhi", "GA": "Goa", "GJ": "Gujarat", "HR": "Haryana",
-        "HP": "Himachal Pradesh", "JH": "Jharkhand", "JK": "Jammu and Kashmir",
-        "KA": "Karnataka", "KL": "Kerala", "LA": "Ladakh", "LD": "Lakshadweep",
-        "MH": "Maharashtra", "ML": "Meghalaya", "MN": "Manipur",
-        "MP": "Madhya Pradesh", "MZ": "Mizoram", "NL": "Nagaland",
-        "OD": "Odisha", "PB": "Punjab", "PY": "Puducherry",
-        "RJ": "Rajasthan", "SK": "Sikkim", "TN": "Tamil Nadu",
-        "TR": "Tripura", "TS": "Telangana", "UK": "Uttarakhand",
-        "UP": "Uttar Pradesh", "WB": "West Bengal"
-    }
-    return states.get(code, "Not identified from registration prefix")
-
-def get_rto_code(number):
+def rto_code(number):
     if number[2:4] == "BH":
         return "BH"
     match = re.match(r"\d{1,2}", number[2:])
-    if not match:
-        return None
-    return number[:2] + match.group().zfill(2)
+    return number[:2] + match.group().zfill(2) if match else None
 
-# ---------- Live RTO lookup ----------
 def fetch_rto(number):
-    code = get_rto_code(number)
-    state = "Bharat Series" if code == "BH" else get_state_name(number[:2])
-
+    code = rto_code(number)
     if code == "BH":
         return {
-            "state": state,
-            "code": code,
+            "state": "Bharat Series",
+            "code": "BH",
             "office": "Bharat Series registration",
-            "source": "Registration number format"
+            "source": "Registration format"
         }
 
-    if not RTO_API:
-        return {
-            "state": state, "code": code,
-            "office": "Live RTO provider not configured",
-            "source": "No live RTO provider configured"
-        }
-
-    url = RTO_API.rstrip("/") + "/" + code
+    state = state_name(number[:2])
     try:
+        url = RTO_API.rstrip("/") + "/" + code
         response = requests.get(
-            url,
-            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-            timeout=REQUEST_TIMEOUT
+            url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+            timeout=HTTP_TIMEOUT
         )
         response.raise_for_status()
         payload = response.json()
-
         office = find_value(payload, [
             "office", "office_name", "rto_name", "rto_office",
             "name", "location", "district", "city"
         ])
         api_state = find_value(payload, ["state", "state_name", "stateName"])
-        api_code = find_value(payload, ["rto_code", "code", "rtoCode"])
-
-        if office:
+        if available(office):
             return {
-                "state": value_or_na(api_state) if api_state else state,
-                "code": value_or_na(api_code) if api_code else code,
-                "office": value_or_na(office),
-                "source": "Live online RTO directory"
+                "state": show(api_state) if available(api_state) else state,
+                "code": code,
+                "office": show(office),
+                "source": "Live RTO directory"
             }
-
-        logger.warning("RTO response did not contain an office field for %s", code)
         return {
             "state": state, "code": code,
-            "office": "No office result returned by provider",
-            "source": "RTO provider returned no matching office"
-        }
-
-    except requests.Timeout:
-        logger.warning("RTO lookup timed out for %s", code)
-        return {
-            "state": state, "code": code,
-            "office": "Lookup timed out; try again",
-            "source": "Live RTO lookup timed out"
+            "office": "No office result returned",
+            "source": "RTO directory returned no matching office"
         }
     except (requests.RequestException, ValueError) as exc:
-        logger.warning("RTO lookup failed for %s: %s", code, exc)
+        log.warning("RTO lookup failed for %s: %s", code, exc)
         return {
             "state": state, "code": code,
             "office": "Live lookup temporarily unavailable",
-            "source": "RTO provider unavailable"
+            "source": "RTO directory unavailable"
         }
 
-# ---------- VIN decode ----------
+# ---------------- Optional RC sandbox adapter ----------------
+def build_rc_payload(registration):
+    """
+    Template example: {"vehicle_number":"{registration}"}
+    Set RC_REQUEST_TEMPLATE to the exact JSON body documented by your provider.
+    """
+    try:
+        template = json.loads(RC_REQUEST_TEMPLATE)
+        def replace(value):
+            if isinstance(value, str):
+                return value.replace("{registration}", registration)
+            if isinstance(value, list):
+                return [replace(x) for x in value]
+            if isinstance(value, dict):
+                return {k: replace(v) for k, v in value.items()}
+            return value
+        return replace(template)
+    except json.JSONDecodeError as exc:
+        raise ValueError("RC_REQUEST_TEMPLATE must be valid JSON") from exc
+
+def fetch_rc_sandbox(registration):
+    if not RC_API_URL or not RC_API_KEY:
+        return None, "RC sandbox not configured"
+
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT
+    }
+    auth_value = f"{RC_API_KEY_PREFIX} {RC_API_KEY}".strip()
+    headers[RC_API_KEY_HEADER] = auth_value if RC_API_KEY_PREFIX else RC_API_KEY
+
+    try:
+        payload = build_rc_payload(registration)
+        method = RC_API_METHOD
+        if method == "GET":
+            response = requests.get(
+                RC_API_URL, params=payload, headers=headers, timeout=HTTP_TIMEOUT
+            )
+        elif method == "POST":
+            response = requests.post(
+                RC_API_URL, json=payload, headers=headers, timeout=HTTP_TIMEOUT
+            )
+        else:
+            return None, "Unsupported RC_API_METHOD; use GET or POST"
+
+        if response.status_code in (401, 403):
+            return None, "RC sandbox authentication/permission denied"
+        if response.status_code == 429:
+            return None, "RC sandbox rate limit reached"
+        response.raise_for_status()
+        data = response.json()
+
+        # Optional root path, e.g. "data" or "result.vehicle".
+        if RC_RESPONSE_ROOT:
+            current = data
+            for part in RC_RESPONSE_ROOT.split("."):
+                if isinstance(current, dict):
+                    current = current.get(part)
+                else:
+                    current = None
+                    break
+            if current is not None:
+                data = current
+
+        # Only use owner name if the provider actually returned a recognized field.
+        details = {
+            "owner_name": find_value(data, [
+                "owner_name", "ownername", "owner", "registered_owner",
+                "registered_owner_name"
+            ]),
+            "make_model": find_value(data, [
+                "maker_model", "make_model", "vehicle_model", "model"
+            ]),
+            "manufacturer": find_value(data, ["manufacturer", "maker", "make"]),
+            "fuel": find_value(data, ["fuel_type", "fueltype", "fuel"]),
+            "vehicle_class": find_value(data, [
+                "vehicle_class", "class", "vehicle_category"
+            ]),
+            "registration_date": find_value(data, [
+                "registration_date", "reg_date", "registered_date"
+            ]),
+            "insurance_upto": find_value(data, [
+                "insurance_upto", "insurance_expiry", "insurance_valid_upto"
+            ]),
+            "fitness_upto": find_value(data, [
+                "fitness_upto", "fitness_expiry", "fit_upto"
+            ]),
+            "pucc_upto": find_value(data, ["pucc_upto", "puc_upto", "pucc_expiry"])
+        }
+        return details, "RC sandbox response received"
+    except (requests.RequestException, ValueError) as exc:
+        log.warning("RC sandbox request failed: %s", exc)
+        return None, "RC sandbox request failed; check endpoint, schema and credentials"
+
+# ---------------- VIN decoder ----------------
 def fetch_vin(vin):
     try:
         response = requests.get(
             f"{VIN_API}/{vin}",
             params={"format": "json"},
             headers={"User-Agent": USER_AGENT},
-            timeout=REQUEST_TIMEOUT
+            timeout=HTTP_TIMEOUT
         )
         response.raise_for_status()
         results = response.json().get("Results") or []
-        if not results:
-            return None
-        return results[0]
+        return results[0] if results else None
     except (requests.RequestException, ValueError) as exc:
-        logger.warning("VIN lookup failed: %s", exc)
+        log.warning("VIN decode failed: %s", exc)
         return None
 
-# ---------- Telegram UI ----------
+# ---------------- Telegram UI ----------------
 def official_buttons():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            "🔎 Official RC Status — Parivahan",
-            url="https://parivahan.gov.in/rcdlstatus/?pur_cd=101"
-        )],
-        [InlineKeyboardButton(
-            "🚨 Official eChallan Check",
-            url="https://echallan.parivahan.gov.in/"
-        )],
-        [InlineKeyboardButton(
-            "📱 Parivahan Website",
-            url="https://parivahan.gov.in/"
-        )]
+        [InlineKeyboardButton("🔎 Official RC Status — Parivahan",
+                              url="https://parivahan.gov.in/rcdlstatus/?pur_cd=101")],
+        [InlineKeyboardButton("🚨 Official eChallan Check",
+                              url="https://echallan.parivahan.gov.in/")],
+        [InlineKeyboardButton("📱 Parivahan Website",
+                              url="https://parivahan.gov.in/")]
     ])
 
-def report_time():
+def timestamp():
     return datetime.now(timezone.utc).strftime("%d-%m-%Y %H:%M UTC")
+
+async def run_blocking(func, *args):
+    return await asyncio.to_thread(func, *args)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "🚘 Welcome to WHEEL47 V8 — Free Edition\n\n"
-        "Send an Indian vehicle registration number.\n"
-        "Example: KL02CC3490\n\n"
-        "Or send a 17-character VIN.\n"
-        "Example: 1HGCM82633A004352\n\n"
-        "Live RTO directory lookup and supported VIN decoding are available.\n"
-        "Private RC owner/details are not exposed by this free bot.\n\n"
+        "🚘 WELCOME TO WHEEL47 — SANDBOX EDITION\n\n"
+        "Send an Indian registration number, e.g. KL02CC3490\n"
+        "Or send a 17-character VIN.\n\n"
+        "Features: live RTO directory, VIN decoder and optional RC API sandbox.\n"
+        "Owner name is shown masked only if returned by the configured provider.\n\n"
         "Commands: /help /about /usage"
     )
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "How to use Wheel47:\n\n"
-        "• Vehicle number: KL02CC3490\n"
-        "• VIN: 17 letters/numbers (excluding I, O and Q)\n\n"
-        "The bot checks a live RTO directory where available. "
-        "For official RC, insurance, fitness, PUCC and challan status, "
-        "use the official buttons in the report.\n\n"
-        "A directory result is not official RC verification."
+        "Send a registration number such as KL07AB1234 or a valid 17-character VIN.\n\n"
+        "The RTO directory is not an official RC record. VIN decoding coverage varies.\n"
+        "RC sandbox data depends on your provider credentials and access permissions."
     )
 
 async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "WHEEL47 V8 — Free Edition\n\n"
+        "WHEEL47 Sandbox Edition\n"
         "• Live RTO directory lookup\n"
-        "• NHTSA vPIC VIN decoder (coverage varies by vehicle)\n"
-        "• Official Parivahan and eChallan links\n"
-        "• Persistent daily usage limit\n"
-        "• No paid RC API required\n\n"
-        "This bot does not scrape protected government services, "
-        "identify vehicle owners, or invent missing RC details."
+        "• NHTSA vPIC VIN decoder\n"
+        "• Optional configurable RC sandbox connector\n"
+        "• Masked owner name only when provider returns a name\n"
+        "• Daily user quota\n\n"
+        "This bot does not identify owners from public registration numbers "
+        "or bypass government access controls."
     )
 
 async def usage_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    today = date.today().isoformat()
-    with _db_lock:
-        with sqlite3.connect(DATABASE, timeout=15) as conn:
-            row = conn.execute(
-                "SELECT count FROM usage WHERE user_id=? AND usage_date=?",
-                (int(user_id), today)
-            ).fetchone()
-    used = int(row[0]) if row else 0
+    used = get_usage(update.effective_user.id)
     await update.effective_message.reply_text(
-        f"Your daily usage: {used}/{DAILY_LIMIT} checks."
+        f"Daily checks used: {used}/{DAILY_LIMIT}."
     )
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = update.effective_message
-    if not message or not message.text:
+    msg = update.effective_message
+    if not msg or not msg.text:
         return
 
-    number = clean_input(message.text)
-    is_vin = len(number) == 17 and bool(re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", number))
-    registration_type = validate_registration(number)
+    value = clean(msg.text)
+    is_vin = len(value) == 17 and bool(re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", value))
+    reg_type = valid_registration(value)
 
-    if not is_vin and not registration_type:
-        await message.reply_text(
-            "❌ I couldn't recognize that input.\n\n"
-            "Send a registration number like KL02CC3490 "
+    if not is_vin and not reg_type:
+        await msg.reply_text(
+            "❌ Invalid input.\nSend a registration like KL02CC3490 "
             "or a valid 17-character VIN."
         )
         return
 
     allowed, used = consume_quota(update.effective_user.id)
     if not allowed:
-        await message.reply_text(
-            f"Daily limit reached ({DAILY_LIMIT} checks). Please try again tomorrow."
-        )
+        await msg.reply_text(f"Daily limit reached ({DAILY_LIMIT}). Try again tomorrow.")
         return
 
-    status_message = await message.reply_text("🌐 Fetching available live information…")
+    status = await msg.reply_text("🌐 Fetching available information…")
     try:
-        await context.bot.send_chat_action(
-            chat_id=message.chat_id,
-            action=ChatAction.TYPING
-        )
+        await context.bot.send_chat_action(msg.chat_id, ChatAction.TYPING)
 
         if is_vin:
-            data = await _run_in_thread(fetch_vin, number)
+            data = await run_blocking(fetch_vin, value)
             if not data:
-                await status_message.edit_text(
-                    "⚠️ VIN lookup did not return a result.\n"
-                    "Check the VIN and try again. Some Indian-market VINs "
-                    "are not covered by the NHTSA database."
+                await status.edit_text(
+                    "⚠️ VIN decoder returned no result. Check the VIN. "
+                    "Some Indian-market VINs are not covered."
                 )
                 return
-
             report = (
-                "🚘 WHEEL47 V8 — VIN REPORT\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                f"VIN: {number}\n"
-                f"Manufacturer: {value_or_na(data.get('Manufacturer'))}\n"
-                f"Make: {value_or_na(data.get('Make'))}\n"
-                f"Model: {value_or_na(data.get('Model'))}\n"
-                f"Model year: {value_or_na(data.get('ModelYear'))}\n"
-                f"Fuel: {value_or_na(data.get('FuelTypePrimary'))}\n"
-                f"Engine displacement: {value_or_na(data.get('DisplacementL'))} L\n"
-                f"Body class: {value_or_na(data.get('BodyClass'))}\n"
-                f"Vehicle type: {value_or_na(data.get('VehicleType'))}\n"
-                f"Plant country: {value_or_na(data.get('PlantCountry'))}\n\n"
+                "🚘 WHEEL47 — VIN REPORT\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"VIN: {value}\n"
+                f"Manufacturer: {show(data.get('Manufacturer'))}\n"
+                f"Make: {show(data.get('Make'))}\n"
+                f"Model: {show(data.get('Model'))}\n"
+                f"Model year: {show(data.get('ModelYear'))}\n"
+                f"Fuel: {show(data.get('FuelTypePrimary'))}\n"
+                f"Engine displacement: {show(data.get('DisplacementL'))} L\n"
+                f"Body class: {show(data.get('BodyClass'))}\n"
+                f"Vehicle type: {show(data.get('VehicleType'))}\n"
+                f"Plant country: {show(data.get('PlantCountry'))}\n\n"
                 "Source: NHTSA vPIC live VIN decoder\n"
-                f"Fetched: {report_time()}\n\n"
-                "⚠️ VIN decode is not Indian RC verification."
+                f"Fetched: {timestamp()}\n"
+                "Note: VIN decoding is not Indian RC verification."
             )
-            await status_message.edit_text(report)
+            await status.edit_text(report)
             return
 
-        rto = await _run_in_thread(fetch_rto, number)
+        rto, rc_result = await asyncio.gather(
+            run_blocking(fetch_rto, value),
+            run_blocking(fetch_rc_sandbox, value)
+        )
+
         report = (
-            "🚘 WHEEL47 V8 — VEHICLE REPORT\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            f"Registration number: {number}\n\n"
-            "📍 REGISTRATION IDENTIFICATION\n"
+            "🚘 WHEEL47 — VEHICLE REPORT\n"
             "━━━━━━━━━━━━━━━━━━\n"
+            f"Registration: {value}\n\n"
+            "📍 REGISTRATION IDENTIFICATION\n"
             f"State: {rto['state']}\n"
             f"RTO code: {rto['code'] or 'Not identified'}\n"
             f"RTO office: {rto['office']}\n\n"
-            "📋 VEHICLE / RC DETAILS\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "Manufacturer: Not available from this free public lookup\n"
-            "Model: Not available from this free public lookup\n"
-            "Fuel: Not available from this free public lookup\n"
-            "Vehicle class: Not available from this free public lookup\n"
-            "Registration date: Not available from this free public lookup\n\n"
-            "🛡️ DOCUMENT STATUS\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "Insurance: Verify through official RC service\n"
-            "Fitness: Verify through official RC service\n"
-            "PUCC: Verify through official service\n"
-            "Challan: Check official eChallan portal\n\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"RTO source: {rto['source']}\n"
-            f"Fetched: {report_time()}\n\n"
-            "⚠️ This is an RTO directory lookup, NOT official RC verification. "
-            "No owner or private vehicle data has been retrieved."
+            "👤 OWNER INFORMATION\n"
         )
-        await status_message.edit_text(report, reply_markup=official_buttons())
+
+        if rc_result and rc_result[0]:
+            details, rc_status = rc_result
+            owner = details.get("owner_name")
+            report += (
+                f"Owner name: {mask_owner_name(owner) if available(owner) else 'Not returned by provider'}\n"
+                "Owner privacy: Masked when provided\n\n"
+                "🚗 VEHICLE DETAILS\n"
+                f"Manufacturer: {show(details.get('manufacturer'))}\n"
+                f"Model: {show(details.get('make_model'))}\n"
+                f"Fuel: {show(details.get('fuel'))}\n"
+                f"Vehicle class: {show(details.get('vehicle_class'))}\n"
+                f"Registration date: {show(details.get('registration_date'))}\n\n"
+                "🛡️ DOCUMENT DETAILS\n"
+                f"Insurance expiry: {show(details.get('insurance_upto'))}\n"
+                f"Fitness expiry: {show(details.get('fitness_upto'))}\n"
+                f"PUCC expiry: {show(details.get('pucc_upto'))}\n"
+                f"RC source: Authorized provider sandbox response ({rc_status})\n"
+            )
+        else:
+            reason = rc_result[1] if rc_result else "RC sandbox not configured"
+            report += (
+                "Owner name: Not available\n"
+                "Owner privacy: Protected\n\n"
+                "🚗 VEHICLE DETAILS\n"
+                "Manufacturer: Not available\n"
+                "Model: Not available\n"
+                "Fuel: Not available\n"
+                "Vehicle class: Not available\n"
+                "Registration date: Not available\n\n"
+                "🛡️ DOCUMENT DETAILS\n"
+                "Insurance: Verify through official service\n"
+                "Fitness: Verify through official service\n"
+                "PUCC: Verify through official service\n"
+                f"RC API: {reason}\n"
+            )
+
+        report += (
+            "\n━━━━━━━━━━━━━━━━━━\n"
+            f"RTO source: {rto['source']}\n"
+            f"Fetched: {timestamp()}\n"
+            "Important: RTO directory data is not official RC verification."
+        )
+        await status.edit_text(report, reply_markup=official_buttons())
 
     except Exception:
-        logger.exception("Unhandled message processing error")
+        log.exception("Message handler failed")
         try:
-            await status_message.edit_text(
-                "⚠️ Sorry, Wheel47 couldn't complete that lookup. "
-                "Please try again in a moment."
-            )
+            await status.edit_text("⚠️ Lookup failed unexpectedly. Please try again.")
         except Exception:
             pass
 
-async def _run_in_thread(func, *args):
-    # asyncio.to_thread keeps blocking HTTP calls off Telegram's event loop.
-    import asyncio
-    return await asyncio.to_thread(func, *args)
-
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    logger.error("Telegram update error: %s", context.error, exc_info=context.error)
+    log.error("Telegram update error: %s", context.error, exc_info=context.error)
 
 def main():
     init_db()
-    threading.Thread(target=run_web, daemon=True, name="health-web").start()
+    threading.Thread(target=run_web, daemon=True, name="wheel47-health").start()
 
     application = Application.builder().token(TOKEN).build()
     application.add_handler(CommandHandler("start", start))
@@ -453,8 +562,8 @@ def main():
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     application.add_error_handler(error_handler)
 
-    logger.info("Wheel47 V8 starting; daily limit=%s", DAILY_LIMIT)
-    application.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+    log.info("Wheel47 sandbox bot starting; daily limit=%s", DAILY_LIMIT)
+    application.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
     main()
