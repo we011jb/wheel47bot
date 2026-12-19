@@ -4,11 +4,10 @@ services:
     name: wheel47-bot
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: python bot.py
+    startCommand: python main.py
     healthCheckPath: /health
     envVars:
       - key: TOKEN
         sync: false
       - key: PYTHON_VERSION
         value: 3.11.11
-        
