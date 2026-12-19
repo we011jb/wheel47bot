@@ -2,7 +2,7 @@ import os
 import threading
 import requests
 from flask import Flask
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
 TOKEN = os.environ.get("TOKEN")
@@ -17,64 +17,22 @@ def run_web():
     port = int(os.environ.get("PORT", 10000))
     app_web.run(host="0.0.0.0", port=port)
 
-RTO = {
-    "KL07": "Kochi, Ernakulam",
-    "KL39": "Thripunithura, Ernakulam",
-    "KL41": "Aluva, Ernakulam",
-    "KL40": "Perumbavoor, Ernakulam",
-    "KL01": "Thiruvananthapuram",
-    "KL11": "Kozhikode",
-    "KL08": "Thrissur",
-    "KL05": "Kottayam",
-    "KL13": "Kannur",
-    "KL09": "Palakkad",
+STATE = {
+    "KL":"Kerala","TN":"Tamil Nadu","KA":"Karnataka","MH":"Maharashtra",
+    "DL":"Delhi","AP":"Andhra Pradesh","TS":"Telangana","GJ":"Gujarat",
+    "RJ":"Rajasthan","UP":"Uttar Pradesh","WB":"West Bengal","MP":"Madhya Pradesh",
+    "HR":"Haryana","PB":"Punjab","GA":"Goa","PY":"Puducherry"
 }
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Welcome!\n\nSend vehicle number\nExample: KL07AB1234\n\nOr send VIN number (17 letters/numbers)"
-    )
-
-async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip().upper().replace(" ", "").replace("-", "")
-
-    if len(text) == 17:
-        url = f"https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValues/{text}?format=json"
-        try:
-            data = requests.get(url, timeout=10).json()['Results'][0]
-            reply = (
-                f"VIN Details\n\n"
-                f"Company: {data.get('Make')}\n"
-                f"Model: {data.get('Model')}\n"
-                f"Year: {data.get('ModelYear')}\n"
-                f"Fuel: {data.get('FuelTypePrimary')}\n"
-                f"Body Type: {data.get('BodyClass')}\n"
-                f"Made In: {data.get('PlantCountry')}"
-            )
-        except:
-            reply = "VIN not found. Check number again."
-        await update.message.reply_text(reply)
-        return
-
-    if len(text) >= 6:
-        code = text[:4]
-        place = RTO.get(code, "RTO place not in list")
-        reply = (
-            f"Vehicle Number: {text}\n"
-            f"RTO Code: {code}\n"
-            f"RTO Place: {place}\n\n"
-            f"Check Challan:\nhttps://echallan.parivahan.gov.in/\n\n"
-            f"Check RC and Insurance:\nhttps://parivahan.gov.in/"
-        )
-        await update.message.reply_text(reply)
-        return
-
-    await update.message.reply_text("Please send correct number.")
-
-if __name__ == "__main__":
-    threading.Thread(target=run_web).start()
-    app = Application.builder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(MessageHandler(filters.TEXT, handle))
-    print("Bot is running...")
-    app.run_polling()
+RTO = {
+    "KL01":"Thiruvananthapuram","KL02":"Kollam","KL03":"Pathanamthitta",
+    "KL04":"Alappuzha","KL05":"Kottayam","KL06":"Idukki","KL07":"Kochi, Ernakulam",
+    "KL08":"Thrissur","KL09":"Palakkad","KL10":"Malappuram","KL11":"Kozhikode",
+    "KL12":"Wayanad","KL13":"Kannur","KL14":"Kasaragod","KL15":"KSRTC Thiruvananthapuram",
+    "KL16":"Attingal","KL17":"Muvattupuzha","KL18":"Vadakara","KL19":"Parassala",
+    "KL20":"Neyyattinkara","KL21":"Nedumangad","KL22":"Kazhakootam","KL23":"Karunagappally",
+    "KL24":"Kottarakkara","KL25":"Punalur","KL26":"Adoor","KL27":"Thiruvalla",
+    "KL28":"Mallappally","KL29":"Kayamkulam","KL30":"Chengannur","KL31":"Mavelikkara",
+    "KL32":"Cherthala","KL33":"Changanassery","KL34":"Kanjirappally","KL35":"Pala",
+    "KL36":"Vaikom","KL37":"Vandiperiyar","KL38":"Thodupuzha","KL39":"Thripunithura",
+    "KL40":"Perumbavoor","KL41":"Aluva","KL42":"North Paravur","KL43":"Mattancherry",
